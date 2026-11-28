@@ -67,7 +67,7 @@ from mmm.models.io_layers import IoSpec
 from mmm.models.policy import MmmPolicy
 from mmm.teacher.controller import ControllerState, StepRecord
 from mmm.teacher.trajectory import TrajectoryPredictor
-from mmm.training.checkpoints import load_checkpoint
+from mmm.training.checkpoints import load_checkpoint, read_metadata
 
 __all__ = ["ModelController", "load_policy_from_manifest", "build_policy"]
 
@@ -145,9 +145,17 @@ def load_policy_from_manifest(
 ):
     """Load a published checkpoint, using the manifest beside it.
 
+    Falls back to the architecture block `save_checkpoint` writes into the
+    safetensors header when no `manifest.json` is present. A checkpoint
+    downloaded on its own -- one file pulled from a Hugging Face repo, say --
+    is therefore loadable, which it has to be: the manifest is a convenience
+    published alongside, not the only record of the architecture.
+    `mmm.training.phase2_distill.build_sft_policy` has always read it this way.
+
     Args:
         checkpoint: a `.safetensors` file.
-        manifest: `manifest.json`. Defaults to the one in the same folder.
+        manifest: `manifest.json`. Defaults to the one in the same folder, and
+            is optional when the checkpoint carries its own architecture.
         device: where to put the weights.
 
     Returns:
@@ -157,18 +165,18 @@ def load_policy_from_manifest(
         raise FileNotFoundError(f"{checkpoint} not found")
 
     manifest = manifest or os.path.join(os.path.dirname(checkpoint), "manifest.json")
-    if not os.path.isfile(manifest):
-        raise FileNotFoundError(
-            f"{manifest} not found. A checkpoint alone does not say how wide "
-            "the model is, so it cannot be rebuilt without the manifest that "
-            "was published with it."
-        )
-
-    with open(manifest, encoding="utf-8") as handle:
-        blob = json.load(handle)
-    architecture = blob.get("architecture")
+    if os.path.isfile(manifest):
+        with open(manifest, encoding="utf-8") as handle:
+            architecture = (json.load(handle) or {}).get("architecture")
+        source = manifest
+    else:
+        architecture = (read_metadata(checkpoint) or {}).get("architecture")
+        source = f"{checkpoint}'s own metadata"
     if not architecture:
-        raise ValueError(f"{manifest} has no 'architecture' block")
+        raise ValueError(
+            f"no 'architecture' block in {source}. Looked for {manifest} and "
+            "in the checkpoint's safetensors header."
+        )
 
     policy = build_policy(architecture)
     metadata = load_checkpoint(checkpoint, policy=policy, device=device, strict=True)
