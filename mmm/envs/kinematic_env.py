@@ -178,6 +178,10 @@ class KinematicEnv:
             the model's own predicted velocity and is the honest test of
             whether it learned to steer, which is what Phase 3 is polishing.
         thresholds: contact detection thresholds, data dependent.
+        elevated_contacts: label a foot planted at any height rather than only
+            near the ground. Must match the setting Phase 2 trained with, or
+            `P_slide` penalises a different set of frames than the policy was
+            taught to treat as planted.
         divergence_height: hips height outside this range, in the data's units,
             ends the episode. LaFAN1 resolved is centimetres.
     """
@@ -190,6 +194,7 @@ class KinematicEnv:
         root_source: str = "animation",
         joystick_config: JoystickConfig | None = None,
         thresholds: ContactThresholds | None = None,
+        elevated_contacts: bool = False,
         divergence_height: tuple[float, float] = (40.0, 140.0),
     ):
         self.database = database
@@ -201,6 +206,13 @@ class KinematicEnv:
         self.joystick_config = joystick_config or JoystickConfig()
         self.thresholds = thresholds or ContactThresholds()
         self.divergence_height = divergence_height
+
+        if elevated_contacts:
+            from mmm.data.contacts_elevated import detect_contacts_any_height
+
+            self._detect = detect_contacts_any_height
+        else:
+            self._detect = detect_contacts
 
         self.index = KnnIndex(database)
         # search_interval is effectively infinite for the same reason
@@ -274,7 +286,7 @@ class KinematicEnv:
                 )
 
         collected: dict = {key: [] for key in (
-            "poses", "origin", "forward", "teacher", "contacts",
+            "poses", "origin", "forward", "teacher",
             "desired_origin", "desired_forward", "alive",
         )}
         self._advance(
@@ -296,7 +308,7 @@ class KinematicEnv:
             origin=torch.stack(collected["origin"], dim=1),
             forward=torch.stack(collected["forward"], dim=1),
             teacher_positions=teacher_positions,
-            contacts=torch.from_numpy(np.stack(collected["contacts"], axis=1)).to(self.device),
+            contacts=torch.from_numpy(self._teacher_contacts(teacher_poses)).to(self.device),
             desired_origin=torch.from_numpy(
                 np.stack(collected["desired_origin"], axis=1)
             ).to(self.device),
@@ -369,7 +381,6 @@ class KinematicEnv:
                 collect["origin"].append(origin_t)
                 collect["forward"].append(forward_t)
                 collect["teacher"].append(teacher_poses.copy())
-                collect["contacts"].append(self._teacher_contacts(teacher_poses))
                 collect["desired_origin"].append(desired_origin.copy())
                 collect["desired_forward"].append(desired_forward.copy())
                 collect["alive"].append(alive.copy())
@@ -391,23 +402,30 @@ class KinematicEnv:
         return finite & (height > low) & (height < high)
 
     def _teacher_contacts(self, teacher_poses: np.ndarray) -> np.ndarray:
-        """Foot contacts detected on the teacher's reference pose.
+        """Foot contacts detected on the teacher's reference poses.
 
-        Detection needs a short history for its speed term, but the teacher's
-        answers at consecutive frames are independent retrievals rather than a
-        continuous clip, so a per frame call on a single frame is what is
-        honest here: the height threshold carries the signal and the speed
-        threshold degrades to "not moving", which for a one frame window it
-        cannot contradict.
+        Args:
+            teacher_poses: `(B, T, pose_dim)`, the whole episode.
+
+        Returns:
+            `(B, T, 2)` float, left foot then right foot.
+
+        Detected over the entire episode at once rather than frame by frame.
+        Detection is not a per frame function: the speed test needs a
+        predecessor, the hysteresis needs the previous label, and the elevated
+        detector's second test asks whether a foot has been still for a
+        sustained stretch. Called one frame at a time all three degrade --
+        silently, and to something that still returns plausible looking
+        booleans, which is the dangerous kind of wrong.
         """
-        positions = self._positions_numpy(teacher_poses[:, None])[:, 0]
-        contacts = np.zeros((len(teacher_poses), 2), np.float32)
-        for b in range(len(teacher_poses)):
-            labelled = detect_contacts(
-                positions[b][None], self.skeleton,
+        batch = teacher_poses.shape[0]
+        positions = self._positions_numpy(teacher_poses)
+        contacts = np.zeros(teacher_poses.shape[:2] + (2,), np.float32)
+        for b in range(batch):
+            contacts[b] = self._detect(
+                positions[b], self.skeleton,
                 frame_time=self.frame_time, thresholds=self.thresholds,
-            )
-            contacts[b] = labelled[0].astype(np.float32)
+            ).astype(np.float32)
         return contacts
 
     def _positions_torch(self, poses: torch.Tensor) -> torch.Tensor:
