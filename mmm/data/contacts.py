@@ -27,7 +27,13 @@ import numpy as np
 
 from mmm.data.skeleton import LEFT_FOOT, RIGHT_FOOT, Skeleton
 
-__all__ = ["ContactThresholds", "detect_contacts", "contact_report", "CONTACT_JOINTS"]
+__all__ = [
+    "ContactThresholds",
+    "detect_contacts",
+    "contact_report",
+    "contact_joint_indices",
+    "CONTACT_JOINTS",
+]
 
 # The joints contact is detected at, left then right. See the module docstring
 # for why these are the toes rather than the ankles.
@@ -94,6 +100,31 @@ def _remove_short_runs(state: np.ndarray, min_duration: int) -> np.ndarray:
     return state
 
 
+def contact_joint_indices(skeleton: Skeleton, joints=None) -> list[int]:
+    """The joint indices contact is measured at, left foot then right foot.
+
+    Shared so that the detector and the Phase 3 foot sliding term cannot
+    disagree about which joints they mean: a penalty measured at the ankle
+    against a mask detected at the toe would be subtly wrong in a way nothing
+    would flag.
+
+    Args:
+        skeleton: the skeleton to resolve names against.
+        joints: joint names, left then right. Defaults to `CONTACT_JOINTS`.
+
+    Returns:
+        One index per requested joint.
+    """
+    if joints is None:
+        joints = CONTACT_JOINTS
+    # Fall back to the ankles on a skeleton without toes, so this still works
+    # on the SMPL 22 joint tree used by the AMASS route.
+    return [
+        skeleton.index(name) if skeleton.has(name) else skeleton.index(fallback)
+        for name, fallback in zip(joints, (LEFT_FOOT, RIGHT_FOOT))
+    ]
+
+
 def detect_contacts(
     joint_positions: np.ndarray,
     skeleton: Skeleton,
@@ -116,14 +147,7 @@ def detect_contacts(
         `(n_frames, 2)` booleans, left foot then right foot.
     """
     thresholds = thresholds or ContactThresholds()
-    if joints is None:
-        joints = CONTACT_JOINTS
-    # Fall back to the ankles on a skeleton without toes, so this still works
-    # on the SMPL 22 joint tree used by the AMASS route.
-    feet = [
-        skeleton.index(name) if skeleton.has(name) else skeleton.index(fallback)
-        for name, fallback in zip(joints, (LEFT_FOOT, RIGHT_FOOT))
-    ]
+    feet = contact_joint_indices(skeleton, joints)
 
     contacts = np.zeros((len(joint_positions), len(feet)), dtype=bool)
     for f, joint in enumerate(feet):
