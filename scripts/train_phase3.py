@@ -59,7 +59,12 @@ def parse_args(argv=None):
     data.add_argument("--max-frames", type=int, default=0)
     data.add_argument("--trim-calibration", action="store_true")
     data.add_argument("--full-skeleton", action="store_true")
-    data.add_argument("--elevated-contacts", action="store_true")
+    data.add_argument(
+        "--elevated-contacts", action="store_true",
+        help="label a foot planted at any height, not only near the ground. "
+        "Match whatever Phase 2 trained with: P_slide would otherwise "
+        "penalise a different set of frames than the policy learned on.",
+    )
 
     model = parser.add_argument_group("model")
     model.add_argument(
@@ -138,8 +143,7 @@ def main(argv=None) -> int:
         out_dir=workspace.database,
         cache_dir=workspace.cache,
         pattern=args.pattern,
-        max_frames=args.max_frames or None,
-        elevated_contacts=args.elevated_contacts,
+        max_frames=args.max_frames,
         full_skeleton=args.full_skeleton,
         trim_calibration=args.trim_calibration,
     )
@@ -156,6 +160,7 @@ def main(argv=None) -> int:
         device=args.device,
         k=args.k,
         joystick_config=JoystickConfig(),
+        elevated_contacts=args.elevated_contacts,
     )
 
     config = DirectGradientConfig(
