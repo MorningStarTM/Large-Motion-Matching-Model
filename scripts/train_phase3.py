@@ -74,6 +74,13 @@ def parse_args(argv=None):
         "which is exactly classic motion matching.",
     )
     model.add_argument("--manifest", default="", help="defaults to one beside the checkpoint")
+    model.add_argument(
+        "--resume", default="",
+        help="continue an interrupted Phase 3 run from its checkpoint, "
+        "restoring the optimizer, the iteration counter and the history. "
+        "'auto' picks up last.safetensors in --out if there is one, which is "
+        "what a Colab session that timed out needs.",
+    )
 
     algo = parser.add_argument_group("algorithm")
     algo.add_argument("--algo", default="direct", choices=["direct", "ppo"])
@@ -111,7 +118,23 @@ def parse_args(argv=None):
     runtime.add_argument("--database-dir", default="")
     runtime.add_argument("--cache-dir", default="")
     runtime.add_argument("--log-every", type=int, default=1)
-    runtime.add_argument("--save-every", type=int, default=50)
+    runtime.add_argument(
+        "--save-every", type=int, default=50,
+        help="iterations between writes of last.safetensors, the resume point",
+    )
+    runtime.add_argument(
+        "--snapshot-every", type=int, default=500,
+        help="iterations between numbered snapshots kept as a record of the "
+        "progression. No checkpoint is selected by reward: a higher reward "
+        "does not reliably mean better motion, so the choice between snapshots "
+        "is made by rendering rollouts and looking. 0 disables them.",
+    )
+    runtime.add_argument(
+        "--smoothing", type=int, default=50,
+        help="iterations averaged for the reported running mean. Each episode "
+        "is a fresh random start and joystick, so a single iteration's reward "
+        "reflects episode difficulty as much as policy quality.",
+    )
 
     return parser.parse_args(argv)
 
@@ -182,6 +205,8 @@ def main(argv=None) -> int:
         ),
         log_every=args.log_every,
         save_every=args.save_every,
+        snapshot_every=args.snapshot_every,
+        smoothing=args.smoothing,
     )
 
     with open(os.path.join(workspace.out, "run_args.json"), "w", encoding="utf-8") as handle:
@@ -190,6 +215,15 @@ def main(argv=None) -> int:
     trainer = DirectGradientTrainer(
         policy, env, config, checkpoint_dir=workspace.out, architecture=architecture
     )
+
+    resume = args.resume
+    if resume == "auto":
+        candidate = os.path.join(workspace.out, "last.safetensors")
+        resume = candidate if os.path.exists(candidate) else ""
+        print(f"--resume auto: {'resuming ' + resume if resume else 'nothing to resume from'}")
+    if resume:
+        trainer.resume(resume)
+
     trainer.train()
     print(f"done -> {workspace.out}")
     return 0
