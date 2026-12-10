@@ -12,6 +12,25 @@ Sliding is measured at the same joints contact is detected at -- the toes, not
 the ankles; see `mmm.data.contacts` for why -- via `contact_joint_indices`, so
 the mask and the penalty cannot refer to different joints.
 
+It must be measured in world space
+----------------------------------
+`origin` and `forward` are not optional refinements; without them this metric
+is backwards. In character space the root's translation has been divided out,
+so a foot that is genuinely planted on the ground sweeps *backwards past the
+body* at exactly the character's forward speed. Standing still is then the only
+way to score zero.
+
+Measured: a window of real LaFAN1 walking scores 17.6 in character space,
+while a pose held perfectly still scores 0.0. Phase 3 optimised that for 2500
+iterations and converged on precisely what it asked for -- a statue gliding
+across the floor, articulating 0.012 of what real motion does. The term was
+not being gamed; it was being satisfied.
+
+So `origin` and `forward` convert the feet back to world space before any
+differencing. They are kept as arguments rather than being made mandatory only
+because `None` has to mean something for the handful of call sites that have no
+root to offer, and it means "character space, which is wrong" -- it warns.
+
 Which contacts to pass
 ----------------------
 When *comparing methods*, pass contacts from `detect_contacts`, not a model's
@@ -30,12 +49,40 @@ standing alone.
 
 from __future__ import annotations
 
+import warnings
+
 import torch
 
 from mmm.data.contacts import contact_joint_indices
 from mmm.data.skeleton import Skeleton
 
-__all__ = ["sliding", "sliding_report"]
+__all__ = ["sliding", "sliding_report", "world_feet"]
+
+
+def world_feet(
+    foot_positions: torch.Tensor, origin: torch.Tensor, forward: torch.Tensor
+) -> torch.Tensor:
+    """Character space foot positions to world space, differentiably.
+
+    The torch counterpart of `mmm.data.spaces.from_character_space`, kept here
+    rather than added to that module so the NumPy path the whole data pipeline
+    depends on is not disturbed. Phase 3 backpropagates through this.
+
+    Args:
+        foot_positions: `(..., T, n_feet, 3)` character space.
+        origin: `(..., T, 3)` the root's floor point, y ignored.
+        forward: `(..., T, 2)` the root's unit facing in XZ.
+
+    Returns:
+        `(..., T, n_feet, 3)` world space.
+    """
+    fx = forward[..., None, 0]
+    fz = forward[..., None, 1]
+    x, y, z = foot_positions[..., 0], foot_positions[..., 1], foot_positions[..., 2]
+    # _rotate_out_of_frame on the horizontal part.
+    world_x = x * fz + z * fx + origin[..., None, 0]
+    world_z = -x * fx + z * fz + origin[..., None, 2]
+    return torch.stack([world_x, y, world_z], dim=-1)
 
 
 def sliding(
@@ -44,6 +91,8 @@ def sliding(
     skeleton: Skeleton,
     frame_time: float = 1.0 / 60.0,
     joints=None,
+    origin: torch.Tensor | None = None,
+    forward: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Horizontal speed of each foot while it is labelled planted.
 
@@ -57,6 +106,13 @@ def sliding(
             rather than units per frame.
         joints: joint names to measure at, left then right. Defaults to the
             toes, matching `detect_contacts`.
+        origin: `(..., n_frames, 3)` the realised root floor point, and
+            `forward` `(..., n_frames, 2)` its unit facing. Together they put
+            the feet back in world space, which is the only space in which this
+            measures sliding at all -- see the module docstring. Omitting them
+            warns and measures in character space, where real locomotion scores
+            worse than a statue.
+        forward: see `origin`.
 
     Returns:
         `(..., n_frames, n_feet)`, zero wherever the foot is not planted.
@@ -70,6 +126,17 @@ def sliding(
     """
     feet = contact_joint_indices(skeleton, joints)
     foot_positions = joint_positions[..., feet, :]
+
+    if origin is not None and forward is not None:
+        foot_positions = world_feet(foot_positions, origin, forward)
+    else:
+        warnings.warn(
+            "sliding() called without origin/forward, so the feet stay in "
+            "character space, where a planted foot sweeps backwards at the "
+            "character's own speed. Real walking then scores worse than a "
+            "frozen pose. Pass the realised root.",
+            stacklevel=2,
+        )
 
     # Horizontal only: a planted foot rising or sinking is a different artifact,
     # and penalising it here would fight the contact detector's own height

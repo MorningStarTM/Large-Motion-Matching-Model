@@ -126,6 +126,14 @@ class Episode:
         teacher_positions: `(B, T, J, 3)` the KNN teacher's answer at each
             state the student actually reached. Detached.
         contacts: `(B, T, 2)` detected on the teacher's reference pose.
+        teacher_velocity: `(B, T, J, 3)` the real motion's displacement into
+            each answer frame -- the answer frame minus its own predecessor in
+            the database. Detached. This is the target for `P_move`, and it is
+            taken from inside the matched clip rather than from the difference
+            between consecutive answers, because consecutive answers are not a
+            trajectory: `reference_pose` holds no playback state, so a policy
+            that stops moving gets the same answer every frame. See
+            `mmm.training.reward`.
         desired_origin: `(B, T, 3)` where the joystick asked the character to
             be, advanced by the spring damper independently of what the student
             did, so that drift is visible rather than reset each frame.
@@ -141,6 +149,7 @@ class Episode:
     origin: torch.Tensor
     forward: torch.Tensor
     teacher_positions: torch.Tensor
+    teacher_velocity: torch.Tensor
     contacts: torch.Tensor
     desired_origin: torch.Tensor
     desired_forward: torch.Tensor
@@ -154,6 +163,7 @@ class Episode:
             "origin": self.origin,
             "forward": self.forward,
             "teacher_positions": self.teacher_positions,
+            "teacher_velocity": self.teacher_velocity,
             "contacts": self.contacts,
             "desired_origin": self.desired_origin,
             "desired_forward": self.desired_forward,
@@ -236,11 +246,19 @@ class KinematicEnv:
     ) -> Episode:
         """Run `batch` episodes for `horizon` scored frames.
 
-        The burn-in runs first, under `no_grad` and teacher forced from the
-        database, purely to warm the backbone's hidden state: a random seed
-        frame supplies a pose but leaves the state zeroed, and with the graph
-        live those cold-start frames would be backpropagated as though they
-        were policy error.
+        The burn-in runs first, under `no_grad`, purely to warm the backbone's
+        hidden state: a random seed frame supplies a pose but leaves the state
+        zeroed, and with the graph live those cold-start frames would be
+        backpropagated as though they were policy error.
+
+        It is *not* teacher forced. The burn-in is the same free-running loop
+        as the scored window, so the policy feeds on its own output from the
+        first frame. That is deliberate -- the scored frames must begin from a
+        state the policy actually reaches, not from one the database handed it
+        -- but it means a policy that collapses autoregressively has already
+        collapsed before scoring starts, and the reward will then be measured
+        on a frozen pose without saying so. `scripts/eval_joint_range.py`
+        exists to detect exactly that.
 
         Returns:
             An `Episode` covering the `horizon` scored frames only; the burn-in
@@ -286,7 +304,7 @@ class KinematicEnv:
                 )
 
         collected: dict = {key: [] for key in (
-            "poses", "origin", "forward", "teacher",
+            "poses", "origin", "forward", "teacher", "matched",
             "desired_origin", "desired_forward", "alive",
         )}
         self._advance(
@@ -299,8 +317,13 @@ class KinematicEnv:
         poses = torch.stack(collected["poses"], dim=1)
         joint_positions = self._positions_torch(poses)
         teacher_poses = np.stack(collected["teacher"], axis=1)
-        teacher_positions = torch.from_numpy(
-            self._positions_numpy(teacher_poses)
+        teacher_numpy = self._positions_numpy(teacher_poses)
+        teacher_positions = torch.from_numpy(teacher_numpy).to(self.device)
+        # The matched frame's own predecessor, so the difference is real motion
+        # from inside one clip.
+        matched_poses = np.stack(collected["matched"], axis=1)
+        teacher_velocity = torch.from_numpy(
+            teacher_numpy - self._positions_numpy(matched_poses)
         ).to(self.device)
 
         return Episode(
@@ -308,6 +331,7 @@ class KinematicEnv:
             origin=torch.stack(collected["origin"], dim=1),
             forward=torch.stack(collected["forward"], dim=1),
             teacher_positions=teacher_positions,
+            teacher_velocity=teacher_velocity,
             contacts=torch.from_numpy(self._teacher_contacts(teacher_poses)).to(self.device),
             desired_origin=torch.from_numpy(
                 np.stack(collected["desired_origin"], axis=1)
@@ -364,11 +388,16 @@ class KinematicEnv:
 
             pose_np = pose.detach().cpu().numpy().astype(np.float32)
             teacher_poses = np.zeros_like(pose_np)
+            matched_poses = np.zeros_like(pose_np)
             for b in range(batch):
                 positions, directions = desired[b]
-                teacher_poses[b], _search = self.teacher.reference_pose(
+                teacher_poses[b], search = self.teacher.reference_pose(
                     pose_np[b], positions, directions
                 )
+                # `reference_pose` answers with the frame *after* the best
+                # match, so the best match is that answer's predecessor in the
+                # database and the two differ by one frame of real motion.
+                matched_poses[b] = self.database.animation.poses[int(search.best)]
                 new_origin, new_forward = trajectories[b].step_root(
                     desired_origin[b], desired_forward[b]
                 )
@@ -381,6 +410,7 @@ class KinematicEnv:
                 collect["origin"].append(origin_t)
                 collect["forward"].append(forward_t)
                 collect["teacher"].append(teacher_poses.copy())
+                collect["matched"].append(matched_poses.copy())
                 collect["desired_origin"].append(desired_origin.copy())
                 collect["desired_forward"].append(desired_forward.copy())
                 collect["alive"].append(alive.copy())

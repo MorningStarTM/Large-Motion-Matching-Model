@@ -2,13 +2,51 @@
 Phase 3 reward, per frame (plan section 6.4).
 
     reward_t = -(alpha P_slide + beta P_jerk + gamma P_path + lambda P_teach
-                 + mu P_limit)
+                 + nu P_move + mu P_limit)
 
-- P_slide  foot sliding, the most visible animation bug.
+Why P_move exists
+-----------------
+Without it, the optimum of this reward is a statue. Measured on a Phase 3 run
+of 2500 iterations at horizon 8: the policy converged on a pose constant to
+four decimal places while the root glided on, and it scored well doing it --
+`P_slide` near zero because the feet never move, `P_jerk` at 0.017 because
+nothing accelerates, and `P_teach` small because the scored window ends 16
+frames after a real seed pose, before the drift has had time to show. Per joint
+it articulated 0.012 of what real motion does.
+
+`P_teach` does not stop this, and it is important to understand why. The
+teacher is `KnnController.reference_pose`, which is a *pure function* of the
+student's pose and the desired path: it holds no playback state, so it is
+re-queried from scratch every frame. A student that stops moving therefore
+submits the same query every frame and gets the same answer back. Measured over
+300 frames, the median change in the teacher's answer between consecutive
+frames is exactly zero, and 90% of frames are below 0.07 cm. The leash freezes
+with the policy, and then stops pulling.
+
+P_move breaks that by taking its target from inside the matched clip rather
+than from the sequence of the teacher's answers. The teacher matched some real
+database row; that row has a real successor, and the difference between them is
+genuine motion. A frozen student has zero joint velocity against a target that
+does not, so the penalty is large and does not vanish as the policy freezes.
+
+Taking the velocity from consecutive teacher *answers* instead would not work.
+They are nearest neighbour lookups with no temporal continuity: zero for 90% of
+frames, then a 5 to 125 cm jump when the match snaps to another clip. As a
+velocity target that is zero almost everywhere, which rewards freezing harder,
+plus occasional noise.
+
+- P_slide  foot sliding, the most visible animation bug. Measured in *world*
+           space, via the realised root: in character space a planted foot
+           sweeps backwards at the character's own speed, so the term rewards
+           standing still. See `mmm.eval.foot_sliding`.
 - P_jerk   the second difference of joint position, that is acceleration.
 - P_path   root position and facing error against the desired path.
 - P_teach  FK distance to the KNN teacher's reference pose. Acts like the KL
-           penalty in RLHF and is the main defence against reward hacking.
+           penalty in RLHF, but it is *not* on its own a defence against the
+           policy freezing -- see P_move.
+- P_move   difference between the student's joint velocity and the velocity of
+           the real motion at the frame the teacher matched. This is what makes
+           standing still expensive.
 - P_limit  anatomical joint limit violation. Not yet implemented; see below.
 
 Each term is computed by the matching module in `mmm.eval`, so the quantity
@@ -112,7 +150,7 @@ from mmm.eval.foot_sliding import sliding
 from mmm.eval.jitter import jerk
 from mmm.eval.path_error import path_error
 
-__all__ = ["RewardWeights", "reward"]
+__all__ = ["RewardWeights", "moving_penalty", "reward"]
 
 
 @dataclass
@@ -137,7 +175,11 @@ class RewardWeights:
 
     `teach` should start heavy and be relaxed gradually. It is the leash: it is
     what keeps an improving policy from wandering into motion that scores well
-    and looks wrong, in the same role the KL penalty plays in RLHF.
+    and looks wrong, in the same role the KL penalty plays in RLHF. It is not,
+    by itself, what stops the policy freezing; `move` is.
+
+    `move` should not be set to zero. With it off, the reward's optimum is a
+    statue -- see this module's docstring for the measurement.
     """
 
     slide: float = 1.0
@@ -145,7 +187,56 @@ class RewardWeights:
     path_position: float = 1.0
     path_facing: float = 1.0
     teach: float = 1.0
+    move: float = 1.0
     limit: float = 1.0
+
+
+def moving_penalty(
+    joint_positions: torch.Tensor, teacher_velocity: torch.Tensor | None
+) -> torch.Tensor:
+    """How far the student's joint velocity is from the real motion's, per frame.
+
+    Args:
+        joint_positions: `(..., T, J, 3)` the student's FK positions, character
+            space. Carries gradient.
+        teacher_velocity: `(..., T, J, 3)` the real motion's displacement
+            *into* the frame the teacher answered with: the answer frame minus
+            its own predecessor in the database, both in character space. Must
+            be detached: it comes from an argmin over a database, exactly as
+            `teacher_positions` does.
+            `None` returns zeros, so a caller that has not plumbed it through
+            yet gets the old behaviour and a term reported as zero rather than
+            a missing key.
+
+    Returns:
+        `(..., T)`, mean over joints, in centimetres per frame.
+
+    Frame 0 is zero because the student has no predecessor there, the same
+    convention `mmm.eval.foot_sliding` and `mmm.eval.jitter` use. Measured in
+    *character space*, where the root has already been divided out, so this is
+    articulation and not travel: a character gliding forward in a fixed pose
+    scores badly here, which is the entire point.
+
+    The difference of velocities rather than of magnitudes, deliberately. A
+    policy matched on speed alone could swing a limb the wrong way at the right
+    rate; comparing the vectors asks for the right motion, not merely for
+    motion.
+    """
+    if teacher_velocity is None:
+        return torch.zeros(joint_positions.shape[:-2], dtype=joint_positions.dtype,
+                           device=joint_positions.device)
+
+    student_velocity = (
+        joint_positions[..., 1:, :, :] - joint_positions[..., :-1, :, :]
+    )
+    difference = student_velocity - teacher_velocity[..., 1:, :, :]
+    tail = torch.linalg.vector_norm(difference, dim=-1).mean(dim=-1)
+    # Frame 0 carries no student velocity, so scoring it would charge the
+    # policy for the whole of the teacher's velocity at a frame where it could
+    # not have produced one. Built by concatenation rather than by masking in
+    # place, which keeps the whole function out of autograd's in-place rules.
+    head = torch.zeros_like(tail[..., :1])
+    return torch.cat([head, tail], dim=-1)
 
 
 def reward(
@@ -154,6 +245,7 @@ def reward(
     origin: torch.Tensor,
     forward: torch.Tensor,
     teacher_positions: torch.Tensor,
+    teacher_velocity: torch.Tensor | None = None,
     contacts: torch.Tensor,
     desired_origin: torch.Tensor,
     desired_forward: torch.Tensor,
@@ -195,7 +287,12 @@ def reward(
     """
     weights = weights or RewardWeights()
 
-    slide_per_foot = sliding(joint_positions, contacts, skeleton, frame_time)
+    # origin and forward are what make this measure sliding rather than
+    # measuring forward speed; see `mmm.eval.foot_sliding`.
+    slide_per_foot = sliding(
+        joint_positions, contacts, skeleton, frame_time,
+        origin=origin, forward=forward,
+    )
     p_slide = slide_per_foot.sum(dim=-1)
 
     p_jerk = jerk(joint_positions).mean(dim=-1)
@@ -211,6 +308,8 @@ def reward(
         joint_positions - teacher_positions, dim=-1
     ).mean(dim=-1)
 
+    p_move = moving_penalty(joint_positions, teacher_velocity)
+
     if joint_limits is None:
         p_limit = torch.zeros_like(p_jerk)
     else:
@@ -225,6 +324,7 @@ def reward(
         + weights.path_position * p_path_position
         + weights.path_facing * p_path_facing
         + weights.teach * p_teach
+        + weights.move * p_move
         + weights.limit * p_limit
     )
 
@@ -234,6 +334,7 @@ def reward(
         "path_position": p_path_position,
         "path_facing": p_path_facing,
         "teach": p_teach,
+        "move": p_move,
         "limit": p_limit,
         "total": total,
     }

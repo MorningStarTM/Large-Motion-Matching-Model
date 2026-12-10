@@ -38,6 +38,7 @@ from safetensors.torch import load_file, save_file
 __all__ = [
     "save_checkpoint",
     "load_checkpoint",
+    "load_extra_module",
     "load_backbone",
     "extend_input_layer",
     "read_metadata",
@@ -53,6 +54,7 @@ FORMAT_VERSION = "1"
 
 _OPTIM_PREFIX = "optim.state."
 _POLICY_PREFIX = "policy."
+_EXTRA_PREFIX = "extra."
 
 
 def _flatten_optimizer(state: dict) -> tuple[dict, str]:
@@ -103,6 +105,7 @@ def save_checkpoint(
     policy,
     optimizer=None,
     metadata: dict | None = None,
+    extra_modules: dict | None = None,
 ) -> str:
     """Write a checkpoint.
 
@@ -117,6 +120,15 @@ def save_checkpoint(
             7.96 MB of a 23.89 MB Phase 1 checkpoint.
         metadata: JSON encodable values describing the run. Each is stored as
             its own JSON string in the safetensors header.
+        extra_modules: `{name: module}` for training machinery that is not part
+            of the deployed policy -- RLKNF's critic and its action standard
+            deviation -- stored under `extra.<name>.`. Deliberately a separate
+            namespace rather than a wider policy: `load_checkpoint` reads only
+            the `policy.` keys, so a Phase 3 PPO checkpoint still loads into a
+            plain `MmmPolicy` for the viewer and the exporter with nothing to
+            strip. The alternative, saving an agent module that wraps policy
+            and critic together, would have renamed every policy tensor and
+            orphaned the checkpoint from every other tool in the repository.
 
     Returns:
         The path actually written.
@@ -131,9 +143,14 @@ def save_checkpoint(
         for name, value in policy.state_dict().items()
     }
 
+    for name, module in (extra_modules or {}).items():
+        for key, value in module.state_dict().items():
+            tensors[f"{_EXTRA_PREFIX}{name}.{key}"] = value.detach().cpu().clone()
+
     header = {key: json.dumps(value) for key, value in (metadata or {}).items()}
     header["format_version"] = FORMAT_VERSION
     header["has_optimizer"] = json.dumps(optimizer is not None)
+    header["extra_modules"] = json.dumps(sorted(extra_modules or {}))
 
     if optimizer is not None:
         optimizer_tensors, optimizer_header = _flatten_optimizer(optimizer.state_dict())
@@ -227,6 +244,30 @@ def load_checkpoint(
         optimizer.load_state_dict(_rebuild_optimizer(tensors, header))
 
     return metadata
+
+
+def load_extra_module(path: str, name: str, module, strict: bool = True) -> None:
+    """Load one `extra_modules` entry back into `module`.
+
+    Separate from `load_checkpoint` on purpose. A missing extra is a real
+    failure for the caller that asked for it -- resuming RLKNF without its
+    critic silently restarts value estimation from scratch, which looks like
+    training instability rather than like a bug -- but it must never break
+    loading the policy itself, which is what every other tool does.
+    """
+    tensors = load_file(path, device="cpu")
+    prefix = f"{_EXTRA_PREFIX}{name}."
+    weights = {
+        key[len(prefix) :]: value
+        for key, value in tensors.items()
+        if key.startswith(prefix)
+    }
+    if not weights:
+        raise ValueError(
+            f"{path} holds no '{name}' module. Present: "
+            f"{read_metadata(path).get('extra_modules')}"
+        )
+    module.load_state_dict(weights, strict=strict)
 
 
 # ---------------------------------------------------------------- phase handoff

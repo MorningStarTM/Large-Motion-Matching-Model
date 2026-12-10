@@ -39,10 +39,16 @@ import numpy as np
 import torch
 
 from mmm.data.contacts import CONTACT_JOINTS, detect_contacts
-from mmm.data.database import MotionDatabase, pose_to_hips_height, pose_to_rotations
+from mmm.data.database import (
+    MotionDatabase,
+    pose_to_hips_height,
+    pose_to_root_velocity,
+    pose_to_rotations,
+)
 from mmm.data.fk import forward_kinematics
 from mmm.data.prepare import LOCOMOTION_PATTERN, ensure_database
 from mmm.data.skeleton import HIPS
+from mmm.data.spaces import RootFrame, from_character_space, integrate_root
 from mmm.envs.joystick import JoystickConfig, SyntheticJoystick
 from mmm.models.runtime import ModelController, load_policy_from_manifest
 from mmm.teacher.controller import KnnController
@@ -84,7 +90,17 @@ def parse_args(argv=None):
 
 
 def compute_metrics(poses: np.ndarray, skeleton, frame_time: float) -> dict:
-    """Foot sliding, hips height and jitter over one rollout's poses."""
+    """Foot sliding, hips height and jitter over one rollout's poses.
+
+    Foot sliding is measured in **world** space, which needs the root, which
+    is why the root is integrated here from the poses' own stored velocities
+    rather than left at the origin. In character space the root's translation
+    has been divided out, so a genuinely planted foot sweeps backwards past the
+    body at the character's own speed: real LaFAN1 walking then scores 17.6
+    against a perfectly frozen pose's 0.0, and this metric -- the headline
+    quality number -- ranks a statue as the best model in the comparison. An
+    earlier version of this function did exactly that.
+    """
     n_joints = skeleton.n_joints
     rotations = pose_to_rotations(poses, n_joints)
     heights = pose_to_hips_height(poses, n_joints)
@@ -93,10 +109,22 @@ def compute_metrics(poses: np.ndarray, skeleton, frame_time: float) -> dict:
     positions, _ = forward_kinematics(skeleton, rotations, root)
     contacts = detect_contacts(positions, skeleton, frame_time)
 
+    linear, angular = pose_to_root_velocity(poses, n_joints)
+    origin = np.zeros((len(poses), 3), np.float32)
+    forward = np.zeros((len(poses), 2), np.float32)
+    point = np.zeros(3, np.float32)
+    facing = np.array([0.0, 1.0], np.float32)
+    for frame in range(len(poses)):
+        origin[frame], forward[frame] = point, facing
+        point, facing = integrate_root(
+            point, facing, linear[frame], angular[frame], frame_time
+        )
+    world = from_character_space(positions, RootFrame(origin=origin, forward=forward))
+
     sliding_speeds = []
     for i, name in enumerate(CONTACT_JOINTS):
         joint = skeleton.index(name)
-        horizontal = positions[:, joint, [0, 2]]
+        horizontal = world[:, joint, [0, 2]]
         velocity = np.linalg.norm(np.diff(horizontal, axis=0), axis=-1) / frame_time
         planted = contacts[1:, i] > 0.5
         if planted.any():
