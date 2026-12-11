@@ -66,6 +66,12 @@ TERMS = ("slide", "jerk", "path_position", "path_facing", "teach", "move")
 # improving policy inside motion that still looks right. `jerk` is lightest
 # because it is the term that pays for freezing: it was 0.017 on the statue,
 # and giving it real weight is how the statue got chosen.
+# How much of the total reward each term should account for, at the scale it
+# actually occurs at. These are the research decision the calibration exists to
+# express; the weights that come out are arithmetic. Override with --priority.
+#
+# `jerk` is held well below the rest because it is the term that paid for a
+# statue once: the cheapest way to have low acceleration is to not move.
 PRIORITY = {
     "slide": 1.0,
     "jerk": 0.25,
@@ -93,6 +99,11 @@ def parse_args(argv=None):
     # gave it seventeen times the weight it should have had and cost a 500
     # iteration run. These defaults are set by that term's variance, not by
     # what is quick.
+    parser.add_argument(
+        "--priority", action="append", default=[], metavar="TERM=VALUE",
+        help="override a term's priority, e.g. --priority path_position=3 "
+             "--priority slide=0.5. Repeatable.",
+    )
     parser.add_argument("--windows", type=int, default=16, help="real-motion windows")
     parser.add_argument("--frames", type=int, default=240)
     parser.add_argument("--episodes", type=int, default=128, help="checkpoint rollouts")
@@ -207,6 +218,20 @@ class FrozenEcho:
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    priority = dict(PRIORITY)
+    for item in args.priority:
+        name, _, value = item.partition("=")
+        if name not in priority:
+            raise SystemExit(
+                f"unknown term {name!r}; expected one of {', '.join(PRIORITY)}"
+            )
+        priority[name] = float(value)
+    if priority != PRIORITY:
+        changed = ", ".join(
+            f"{k} {PRIORITY[k]:g}->{priority[k]:g}"
+            for k in PRIORITY if priority[k] != PRIORITY[k]
+        )
+        print(f"priority overrides: {changed}")
     workspace = Workspace.resolve(
         out=None,
         database=args.database_dir or None,
@@ -300,11 +325,11 @@ def main(argv=None) -> int:
     weights = {}
     for name in TERMS:
         magnitude = max(real[name], checkpoint[name] if checkpoint else 0.0, 1e-6)
-        weights[name] = PRIORITY[name] / magnitude
+        weights[name] = priority[name] / magnitude
         line = f"{name:<15s}{real[name]:10.3f}{statue[name]:10.3f}"
         if checkpoint:
             line += f"{checkpoint[name]:12.3f}"
-        line += f"{weights[name]:10.4f}{PRIORITY[name]:13.2f}"
+        line += f"{weights[name]:10.4f}{priority[name]:13.2f}"
         print(line)
 
     # The question the whole exercise exists to answer -- and it has to be

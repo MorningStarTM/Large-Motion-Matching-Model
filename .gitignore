@@ -239,6 +239,11 @@ __marimo__/
 # Runs: checkpoints, logs, teacher rollouts, DAgger datasets
 runs/*
 !runs/README.md
+
+# Training logs pulled off Kaggle and Colab for analysis. Anchored with a
+# leading slash so it cannot also match a logs/ directory inside a package.
+# The *.log rule above already covers the extension; these arrive as .txt.
+/logs/
 *.pt
 *.ckpt
 *.onnx

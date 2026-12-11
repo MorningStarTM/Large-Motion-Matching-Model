@@ -8,7 +8,8 @@ matrices, `FK(.)` joint positions in character space, `r_t` root velocity,
     L_rot     = mean | R(yhat) - R(y) |                             (L1)
     L_pos     = mean | FK(yhat) - FK(y) |
     L_vel     = mean | d FK(yhat) - d FK(y) | / dt, and the same on rotations
-    L_root    = mean | rhat - r |
+    L_rootlin = mean | vhat - v |      root linear velocity, cm/s
+    L_rootang = mean | what - w |      root angular velocity, rad/frame
     L_contact = BCE(chat, c)
     L_res     = w_res * | correction | ^ 2
 
@@ -50,7 +51,8 @@ class LossWeights:
     rotation: float = 1.0
     position: float = 1.0
     velocity: float = 1.0
-    root: float = 1.0
+    root_linear: float = 1.0
+    root_angular: float = 1.0
     hips_height: float = 1.0
     contact: float = 0.1
     residual: float = 0.0
@@ -60,7 +62,8 @@ class LossWeights:
             "rotation": self.rotation,
             "position": self.position,
             "velocity": self.velocity,
-            "root": self.root,
+            "root_linear": self.root_linear,
+            "root_angular": self.root_angular,
             "hips_height": self.hips_height,
             "contact": self.contact,
             "residual": self.residual,
@@ -99,18 +102,24 @@ class PoseLoss:
     # -- helpers ----------------------------------------------------------
 
     def _split(self, pose: torch.Tensor):
-        """Pose vector to `(rotation_matrices, hips_height, root_velocity)`.
+        """Pose to `(rotation_matrices, hips_height, linear, angular)`.
 
-        Mirrors `mmm.data.database`'s layout. The 6D block is passed through
-        `sixd_to_matrix`, which re-orthonormalises, so a raw network output
-        becomes a valid rotation before FK sees it.
+        Mirrors `mmm.data.database`'s layout, which packs the root velocity as
+        three linear components followed by three angular ones. They are
+        returned separately because they are scored separately -- see the note
+        above `l_root_linear` in `__call__` for why.
+
+        The 6D block is passed through `sixd_to_matrix`, which
+        re-orthonormalises, so a raw network output becomes a valid rotation
+        before FK sees it.
         """
         base = self.n_joints * 6
         sixd = pose[..., :base].reshape(pose.shape[:-1] + (self.n_joints, 6))
         matrices = rotations.sixd_to_matrix(sixd)
         hips_height = pose[..., base : base + 1]
-        root_velocity = pose[..., base + 1 : base + 7]
-        return matrices, hips_height, root_velocity
+        linear = pose[..., base + 1 : base + 4]
+        angular = pose[..., base + 4 : base + 7]
+        return matrices, hips_height, linear, angular
 
     def _fk(self, matrices: torch.Tensor, hips_height: torch.Tensor) -> torch.Tensor:
         """Joint positions in character space.
@@ -160,8 +169,8 @@ class PoseLoss:
         if predicted.dim() != 3:
             raise ValueError(f"expected (batch, seq, pose_dim); got {tuple(predicted.shape)}")
 
-        pred_rot, pred_height, pred_root = self._split(predicted)
-        true_rot, true_height, true_root = self._split(target)
+        pred_rot, pred_height, pred_linear, pred_angular = self._split(predicted)
+        true_rot, true_height, true_linear, true_angular = self._split(target)
 
         # Rotation: L1 on the matrices, not on the 6D vectors. Two different 6D
         # vectors can denote the same rotation, so comparing them directly
@@ -185,21 +194,49 @@ class PoseLoss:
         else:
             l_vel = predicted.new_zeros(())
 
-        # Root velocity and hips height, as two separate terms.
+        # Root velocity, as two terms, and hips height as a third.
         #
-        # They used to be summed into one. That was a mistake, and a costly
-        # one: velocity carries numbers around 27 (cm/s) while the height
-        # carries about 0.8 (centimetres over `position_scale`), a ratio of
-        # 33 to 1. `calibrate` then sized the single weight from the combined
-        # magnitude, which velocity dominates, and the height half was scaled
-        # down with it. Measured on the first trained run, a 10 cm error in
-        # the character's height cost 1.6% of the loss while a 5 cm/s error in
-        # its velocity cost 41%.
+        # This is the same bug twice over, found twice. First the height was
+        # summed into the root term: velocity carries numbers around 27 (cm/s)
+        # while the height carries about 0.8 (centimetres over
+        # `position_scale`), a ratio of 33 to 1. `calibrate` sized the single
+        # weight from the combined magnitude, which velocity dominated, and
+        # the height half was scaled down with it. Measured on the first
+        # trained run, a 10 cm error in the character's height cost 1.6% of
+        # the loss while a 5 cm/s error in its velocity cost 41%.
         #
-        # Splitting them lets `calibrate` give each the weight its own scale
-        # deserves. Note this changes what `root` means: it is now velocity
-        # only, so the term is not comparable with runs made before the split.
-        l_root = (pred_root - true_root).abs().mean()
+        # Splitting the height out left the *same* fault inside the root term,
+        # one level down. `root` was a mean over six numbers: three linear
+        # components averaging 20.7 cm/s on LaFAN1 walking and three angular
+        # ones averaging 0.137 rad, a ratio of 151 to 1. The mean was
+        # therefore essentially the linear error alone, and `calibrate` sized
+        # the shared weight from it. Measured on walk1_subject1, turning was
+        # 0.17% of the total loss. Phase 1's GPT-2M run shows what that buys:
+        # a root term of 1.5708 -- pi/2 to four decimals, which is the error
+        # you get from an angle prediction carrying no information at all --
+        # sitting under a calibrated weight of 0.0098. The model never learned
+        # to turn, in any phase, because turning was never asked for.
+        #
+        # Everything downstream followed from that. Phase 3's policy could
+        # not steer, so `path_facing` stuck near 1.0 rad (58 degrees) and
+        # never moved in 500 iterations; deleting the turn output entirely
+        # (beta = 0 in the angular sweep) scored *better* on facing than the
+        # policy's own output, and amplifying it was monotonically worse.
+        # A statue is a reasonable policy when you cannot aim.
+        #
+        # The linear part is divided by `position_scale` like every other
+        # centimetre quantity in this file; the angular part is in radians and
+        # is left alone. That division is half the fix, not cosmetic: it is
+        # what brings the two halves to 0.0070 and 0.0061 on the measurement
+        # above, so `calibrate` hands them comparable weights (0.65 and 0.75)
+        # instead of one small number sized by the other. Turning's share of
+        # the total goes from 0.17% to 16.7%, a factor of 96.
+        #
+        # Note this changes what the root weight means for a third time: there
+        # is no longer a single `root` term, so neither the term nor the
+        # weight is comparable with any run made before this split.
+        l_root_linear = (pred_linear - true_linear).abs().mean() / self.position_scale
+        l_root_angular = (pred_angular - true_angular).abs().mean()
         l_height = (pred_height - true_height).abs().mean() / self.position_scale
 
         w = self.weights
@@ -207,14 +244,16 @@ class PoseLoss:
             w.rotation * l_rot
             + w.position * l_pos
             + w.velocity * l_vel
-            + w.root * l_root
+            + w.root_linear * l_root_linear
+            + w.root_angular * l_root_angular
             + w.hips_height * l_height
         )
         terms = {
             "rotation": float(l_rot.detach()),
             "position": float(l_pos.detach()),
             "velocity": float(l_vel.detach()),
-            "root": float(l_root.detach()),
+            "root_linear": float(l_root_linear.detach()),
+            "root_angular": float(l_root_angular.detach()),
             "hips_height": float(l_height.detach()),
         }
 
@@ -236,18 +275,54 @@ class PoseLoss:
         terms["total"] = float(total.detach())
         return total, terms
 
-    def calibrate(self, predicted: torch.Tensor, target: torch.Tensor) -> dict:
+    #: The terms `calibrate` sizes. `contact` and `residual` are set by hand:
+    #: one is a probability and the other is a regulariser, so neither wants
+    #: to be scaled to the rotation term.
+    CALIBRATED_TERMS = (
+        "rotation",
+        "position",
+        "velocity",
+        "root_linear",
+        "root_angular",
+        "hips_height",
+    )
+
+    def calibrate(
+        self,
+        predicted: torch.Tensor,
+        target: torch.Tensor,
+        max_weight: float = 100.0,
+    ) -> dict:
         """Measure each term's unweighted magnitude and suggest weights.
 
         Plan section 6.2 asks for weights "set so each term has roughly equal
         magnitude". This measures them on one batch and returns the reciprocals
         normalized to the rotation term, which is a defensible starting point
         rather than a guess.
+
+        Args:
+            predicted: `(batch, seq, pose_dim)`, usually the untrained model's
+                own output, so the weights reflect the errors it really makes.
+            target: `(batch, seq, pose_dim)`.
+            max_weight: ceiling on any suggested weight. A term whose measured
+                magnitude is near zero would otherwise be handed an unbounded
+                weight and go on to dominate the total. `root_angular` is the
+                term at risk: it is the smallest of the six by two orders of
+                magnitude, and a batch of mostly straight-line walking has
+                almost no turning in it at all. The cap trades a term that is
+                slightly under-weighted on an unlucky batch for one that
+                cannot blow up the objective. Pass `float("inf")` to disable.
+
+        Returns:
+            One weight per name in `CALIBRATED_TERMS`.
         """
+        if max_weight <= 0.0:
+            raise ValueError(f"max_weight must be positive; got {max_weight}")
+
         saved = self.weights
         self.weights = LossWeights(
-            rotation=1.0, position=1.0, velocity=1.0, root=1.0,
-            hips_height=1.0, contact=0.0,
+            rotation=1.0, position=1.0, velocity=1.0, root_linear=1.0,
+            root_angular=1.0, hips_height=1.0, contact=0.0, residual=0.0,
         )
         try:
             with torch.no_grad():
@@ -257,6 +332,6 @@ class PoseLoss:
 
         reference = max(terms["rotation"], 1e-12)
         return {
-            name: reference / max(terms[name], 1e-12)
-            for name in ("rotation", "position", "velocity", "root", "hips_height")
+            name: min(reference / max(terms[name], 1e-12), max_weight)
+            for name in self.CALIBRATED_TERMS
         }

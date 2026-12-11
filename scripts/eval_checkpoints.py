@@ -210,7 +210,8 @@ def _print_row(label: str, metrics: dict) -> None:
         f"(rot {vs.get('rotation', float('nan')):.4f} "
         f"pos {vs.get('position', float('nan')):.4f} "
         f"vel {vs.get('velocity', float('nan')):.4f} "
-        f"root {vs.get('root', float('nan')):.4f})"
+        f"rlin {vs.get('root_linear', float('nan')):.4f} "
+        f"rang {vs.get('root_angular', float('nan')):.4f})"
     )
 
 
@@ -238,7 +239,20 @@ def main(argv=None) -> int:
     weights = LossWeights()
     calibrated = (read_metadata(args.checkpoint) or {}).get("loss_weights_calibrated")
     if calibrated:
-        weights = LossWeights(**calibrated)
+        # A checkpoint from before the root linear/angular split carries a
+        # `root` key that LossWeights no longer accepts. Dropping unknown keys
+        # beats crashing on an old checkpoint, but say so: the comparison that
+        # follows is then against partly-default weights.
+        unknown = set(calibrated) - set(LossWeights.__dataclass_fields__)
+        if unknown:
+            print(
+                f"note: ignoring stale loss weights {sorted(unknown)} from this "
+                "checkpoint's metadata (the loss terms have changed since it was "
+                "written); those terms fall back to their defaults."
+            )
+        weights = LossWeights(
+            **{k: v for k, v in calibrated.items() if k not in unknown}
+        )
     pose_loss = PoseLoss(database.skeleton, frame_time=database.frame_time, weights=weights)
 
     seed_pose, row = seed_pose_from_database(database, args.seed_frame)

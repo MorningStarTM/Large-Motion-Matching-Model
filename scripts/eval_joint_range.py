@@ -48,9 +48,10 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import numpy as np
 import torch
 
-from mmm.data.database import MotionDatabase
+from mmm.data.database import MotionDatabase, pose_to_root_velocity
 from mmm.data.prepare import LOCOMOTION_PATTERN, ensure_database
 from mmm.envs.joystick import JoystickConfig
 from mmm.envs.kinematic_env import KinematicEnv
@@ -175,6 +176,42 @@ def main(argv=None) -> int:
 
     alive = float(episode.alive.to(torch.float32).mean())
     print(f"\nalive fraction: {alive:.3f}  ({args.episodes} episodes x {args.frames} frames)")
+
+    # Travel speed, and the speed regime the teacher is retrieving.
+    #
+    # The `real` column below is the mean over the *whole* database, which
+    # holds walks, runs and sprints. A policy that simply moves slowly
+    # therefore scores a low ratio without being frozen at all, and the two
+    # failures need telling apart before the table is read: a frozen policy
+    # articulates less than the clips the teacher matches it to, while a slow
+    # one articulates less than the database average but about as much as the
+    # slow clips it is being matched against.
+    frames = episode.origin.shape[1]
+    travel = torch.linalg.vector_norm(
+        episode.origin[:, 1:] - episode.origin[:, :-1], dim=-1
+    )
+    speed = float(travel.mean()) / env.frame_time
+    matched = float(
+        torch.linalg.vector_norm(episode.teacher_velocity.float()[:, 1:], dim=-1).mean()
+    )
+    database_speed = float(
+        np.linalg.norm(
+            pose_to_root_velocity(database.animation.poses, database.skeleton.n_joints)[0],
+            axis=-1,
+        ).mean()
+    )
+    print(f"root speed: {speed:.1f} cm/s  (database {database_speed:.1f} cm/s, "
+          f"ratio {speed / max(database_speed, 1e-6):.3f})")
+    print(f"teacher is matching clips that articulate {matched:.3f} cm/frame")
+    # What the joystick asked for. A policy travelling slower than its own
+    # desired path is not obeying a slow instruction, it is falling behind --
+    # and at a short training horizon `P_path_position` barely charges it for
+    # that, because position error needs frames to accumulate.
+    wanted = np.linalg.norm(
+        np.diff(episode.desired_origin.cpu().numpy(), axis=1), axis=-1
+    ).mean() / env.frame_time
+    print(f"desired speed: {wanted:.1f} cm/s  ->  the policy realises "
+          f"{speed / max(wanted, 1e-6):.2f} of what was asked")
     if alive < 0.9:
         print(
             "  warning: episodes diverged, so the frames below include states "

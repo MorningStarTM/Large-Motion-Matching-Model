@@ -524,11 +524,7 @@ class PreTrainer:
         pose, _, _ = self._rollout(batch, 0.0, training=False)
         suggested = self.loss_fn.calibrate(pose.detach(), batch["target"])
         self.loss_fn.weights = LossWeights(
-            rotation=suggested["rotation"],
-            position=suggested["position"],
-            velocity=suggested["velocity"],
-            root=suggested["root"],
-            hips_height=suggested["hips_height"],
+            **suggested,
             contact=self.config.loss_weights.contact,
             residual=self.config.loss_weights.residual,
         )
@@ -770,7 +766,9 @@ class PreTrainer:
             f"epoch {epoch:3d}/{self.config.epochs} "
             f"| train {train_metrics['total']:.5f} "
             f"(rot {train_metrics['rotation']:.4f} pos {train_metrics['position']:.4f} "
-            f"vel {train_metrics['velocity']:.4f} root {train_metrics['root']:.4f}) "
+            f"vel {train_metrics['velocity']:.4f} "
+            f"rlin {train_metrics['root_linear']:.4f} "
+            f"rang {train_metrics['root_angular']:.4f}) "
             f"| ss {train_metrics['sampling_probability']:.2f}"
         )
         if val_metrics is not None:
@@ -857,6 +855,23 @@ class PreTrainer:
         # would have made `best.pt` selection meaningless across a resume.
         if "loss_weights" in blob:
             saved = blob["loss_weights"]
+            # A checkpoint written before the root velocity term was split
+            # into linear and angular halves carries a single `root` weight.
+            # Loading it would leave both new weights at their default 1.0 --
+            # a different objective than either the old run or a fresh
+            # calibration, and silent, which is the exact failure the rest of
+            # this block exists to prevent. Recalibrating is the honest
+            # recovery: the weights go back to being measured.
+            if "root" in saved and "root_linear" not in saved:
+                if self.distributed.is_main:
+                    print(
+                        "warning: this checkpoint predates the root linear/angular "
+                        f"split and carries one root weight ({saved['root']:.4f}). "
+                        "Its loss weights cannot be restored; they will be "
+                        "recalibrated on the first batch. Numbers from this run "
+                        "are not comparable with the original."
+                    )
+                return blob
             self.loss_fn.weights = LossWeights(
                 **{
                     field: float(saved[field])
