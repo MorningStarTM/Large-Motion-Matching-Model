@@ -194,7 +194,7 @@ class RewardWeights:
 def moving_penalty(
     joint_positions: torch.Tensor, teacher_velocity: torch.Tensor | None
 ) -> torch.Tensor:
-    """How far the student's joint velocity is from the real motion's, per frame.
+    """How much slower than the real motion the student's joints are, per frame.
 
     Args:
         joint_positions: `(..., T, J, 3)` the student's FK positions, character
@@ -217,10 +217,53 @@ def moving_penalty(
     articulation and not travel: a character gliding forward in a fixed pose
     scores badly here, which is the entire point.
 
-    The difference of velocities rather than of magnitudes, deliberately. A
-    policy matched on speed alone could swing a limb the wrong way at the right
-    rate; comparing the vectors asks for the right motion, not merely for
-    motion.
+    Speeds, one-sidedly -- not the difference of the velocity vectors
+    ---------------------------------------------------------------------
+    The first version of this term differenced the vectors,
+    `|v_student - v_teacher|`, on the reasoning that a limb swung the wrong way
+    at the right rate should not count as a solution. That reasoning is sound
+    and the term it produced was a disaster, because of what the identity
+
+        E|v_s - v_t|^2  =  |v_s|^2 + |v_t|^2 - 2<v_s, v_t>
+
+    does when the student's velocity is not yet correlated with the target's.
+    Measured on the Phase 2 checkpoint at the training horizon, the mean cosine
+    between them is **-0.03**: no alignment at all. With the inner product
+    gone, the expression is minimised at `v_s = 0`, and so it was -- scaling
+    the student's velocities down moved the term monotonically towards its
+    floor (2.85 as-is, 1.95 at half speed, 1.13 at zero).
+
+    So the term added to make freezing expensive was instead the single largest
+    *reward* for freezing in the objective: 1.72 centimetres per frame, 1.89 of
+    weighted reward. A 500 iteration run collected it, dropping articulation
+    from 0.282 of real motion to 0.105 and taking 22 of 24 joints below the
+    frozen threshold. The vector difference only rewards motion that is already
+    correctly aligned, which makes it a guard that works solely on a policy
+    that does not need guarding.
+
+    Comparing *speeds* instead removes the inner product from the problem, and
+    taking the positive part removes the other direction of cheating:
+
+        relu(|v_teacher| - |v_student|)
+
+    - frozen pays the full `|v_teacher|`, and no amount of shrinking reduces it
+    - matching the target's speed, in any direction, pays zero
+    - exceeding it pays zero, because overshoot is `P_jerk` and `P_teach`'s to
+      price, and charging for it here would reintroduce a ceiling that the
+      policy could satisfy by slowing down
+
+    Getting the *direction* right is therefore no longer this term's job. It is
+    `P_teach`'s, which compares whole poses against the teacher's answer and is
+    the term with the highest priority in the calibration. The division of
+    labour is deliberate: this term's only duty is to make standing still cost
+    something, and a term with one duty cannot be satisfied by trading it off
+    against itself.
+
+    The residual way to cheat is to jitter in place at the target speed, which
+    scores zero here while being nonsense. That is the opposite failure, it is
+    priced by `P_jerk`, and `scripts/eval_joint_range.py` flags it at a ratio
+    above 2.0 -- so it is observable rather than silent, which is the property
+    the vector-difference version lacked.
     """
     if teacher_velocity is None:
         return torch.zeros(joint_positions.shape[:-2], dtype=joint_positions.dtype,
@@ -229,10 +272,11 @@ def moving_penalty(
     student_velocity = (
         joint_positions[..., 1:, :, :] - joint_positions[..., :-1, :, :]
     )
-    difference = student_velocity - teacher_velocity[..., 1:, :, :]
-    tail = torch.linalg.vector_norm(difference, dim=-1).mean(dim=-1)
+    student_speed = torch.linalg.vector_norm(student_velocity, dim=-1)
+    teacher_speed = torch.linalg.vector_norm(teacher_velocity[..., 1:, :, :], dim=-1)
+    tail = (teacher_speed - student_speed).clamp_min(0.0).mean(dim=-1)
     # Frame 0 carries no student velocity, so scoring it would charge the
-    # policy for the whole of the teacher's velocity at a frame where it could
+    # policy for the whole of the teacher's speed at a frame where it could
     # not have produced one. Built by concatenation rather than by masking in
     # place, which keeps the whole function out of autograd's in-place rules.
     head = torch.zeros_like(tail[..., :1])

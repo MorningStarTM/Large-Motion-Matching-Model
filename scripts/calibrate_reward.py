@@ -87,9 +87,15 @@ def parse_args(argv=None):
     parser.add_argument("--full-skeleton", action="store_true")
     parser.add_argument("--checkpoint", default="", help="optional, but strongly advised")
     parser.add_argument("--manifest", default="")
-    parser.add_argument("--windows", type=int, default=6, help="real-motion windows")
+    # `jerk` varies by two orders of magnitude between rollouts -- the Phase 3
+    # training log ranges 0.007 to 2.68 across iterations of 64 episodes. An
+    # eight episode sample of it read 0.020 against a true value of ~2.3, which
+    # gave it seventeen times the weight it should have had and cost a 500
+    # iteration run. These defaults are set by that term's variance, not by
+    # what is quick.
+    parser.add_argument("--windows", type=int, default=16, help="real-motion windows")
     parser.add_argument("--frames", type=int, default=240)
-    parser.add_argument("--episodes", type=int, default=8, help="checkpoint rollouts")
+    parser.add_argument("--episodes", type=int, default=128, help="checkpoint rollouts")
     parser.add_argument(
         "--rollout-horizon", type=int, default=8,
         help="must match the --horizon you will train with: P_path accumulates "
@@ -171,6 +177,34 @@ def score_real_window(env, database, start: int, frames: int) -> dict:
     )
 
 
+class FrozenEcho:
+    """The policy, replaced by a statue of its own pose.
+
+    This is the trajectory the question is actually about. The `statue`
+    reference built from the database is a *real* frame held still, and on one
+    term that makes it misleading: a real frame's nearest neighbour is itself,
+    so `P_teach` reads 12.8 for it against 34.2 for the policy's own frozen
+    pose, which is off the data manifold and retrieves a worse match. Read from
+    the database statue, `P_teach` looks like it rewards freezing. Read from
+    here, it charges for it -- which is the truth, and the opposite conclusion.
+
+    Echoing `previous` back is an exact freeze: the env feeds each step's
+    output in as the next step's input, so returning the input unchanged holds
+    the pose for the whole horizon while everything else -- the root
+    integration, the desired path advancing, the teacher's stateless lookup --
+    goes on exactly as it does for the real policy.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def initial_state(self, batch, device=None, dtype=None):
+        return self.inner.initial_state(batch, device=device, dtype=dtype)
+
+    def step(self, joystick, previous, state):
+        return previous, None, state
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
     workspace = Workspace.resolve(
@@ -215,6 +249,7 @@ def main(argv=None) -> int:
     statue = average(statue_runs)
 
     checkpoint = None
+    frozen = None
     if args.checkpoint:
         policy, _arch, _meta = load_policy_from_manifest(
             args.checkpoint, manifest=args.manifest or None, device=args.device
@@ -236,6 +271,25 @@ def main(argv=None) -> int:
             )
         checkpoint = {name: float(terms[name].mean()) for name in TERMS}
 
+        # The same rollout with the policy replaced by a statue of its own
+        # pose: same seed, same horizon, same burn-in, so the two differ only
+        # in whether the body moves.
+        with torch.no_grad():
+            episode = env.rollout(
+                FrozenEcho(policy),
+                horizon=args.rollout_horizon,
+                batch=args.episodes,
+                burn_in=args.rollout_burn_in,
+                seed=args.seed,
+                keep_graph=False,
+            )
+            _r, terms = reward(
+                weights=RewardWeights(),
+                frame_time=env.frame_time,
+                **episode.reward_inputs(env.skeleton),
+            )
+        frozen = {name: float(terms[name].mean()) for name in TERMS}
+
     header = f"{'term':<15s}{'real':>10s}{'statue':>10s}"
     if checkpoint:
         header += f"{'checkpoint':>12s}"
@@ -253,21 +307,45 @@ def main(argv=None) -> int:
         line += f"{weights[name]:10.4f}{PRIORITY[name]:13.2f}"
         print(line)
 
-    # The question the whole exercise exists to answer.
-    freeze_gain = sum(
-        weights[name] * (real[name] - statue[name]) for name in ("slide", "jerk")
-    )
-    freeze_cost = sum(
-        weights[name] * (statue[name] - real[name])
-        for name in ("teach", "move", "path_position", "path_facing")
-    )
-    print(f"\nfreezing saves (slide + jerk)      : {freeze_gain:+.3f}")
-    print(f"freezing costs (teach + move + path): {freeze_cost:+.3f}")
-    print(
-        "verdict: "
-        + ("freezing LOSES, as it must" if freeze_cost > freeze_gain else
-           "FREEZING STILL WINS -- do not train on these weights")
-    )
+    # The question the whole exercise exists to answer -- and it has to be
+    # asked of the policy, not of the database. The previous version of this
+    # verdict compared the database statue against real motion, two
+    # trajectories neither of which the policy produces. It reported "freezing
+    # LOSES, as it must" on a set of weights under which freezing beat the
+    # real policy by 1.8, and a 500 iteration run duly froze: articulation fell
+    # from 0.282 of real motion to 0.105, with 22 of 24 joints below the frozen
+    # threshold. What matters is the gradient's choice at the policy's own
+    # operating point, so that is what is measured.
+    if frozen is None:
+        print("\nno --checkpoint given: the freeze verdict needs a policy to "
+              "freeze, so it is skipped. Weights above are scale only.")
+    else:
+        header = f"\n{'term':<15s}{'policy':>10s}{'frozen':>10s}{'weighted':>10s}"
+        print(header)
+        print("-" * (len(header) - 1))
+        margin = 0.0
+        for name in TERMS:
+            delta = weights[name] * (frozen[name] - checkpoint[name])
+            margin += delta
+            print(f"{name:<15s}{checkpoint[name]:10.3f}{frozen[name]:10.3f}"
+                  f"{delta:+10.3f}")
+        print("-" * (len(header) - 1))
+        print(f"{'margin':<15s}{'':10s}{'':10s}{margin:+10.3f}")
+        # A positive margin means the frozen rollout is penalised more than the
+        # policy is, so standing still is the worse of the two.
+        if margin <= 0:
+            print("\nverdict: FREEZING WINS by "
+                  f"{-margin:.3f} -- do not train on these weights")
+        else:
+            against = sum(
+                1 for name in TERMS
+                if weights[name] * (frozen[name] - checkpoint[name]) > 0
+            )
+            print(f"\nverdict: freezing loses by {margin:.3f}, on {against} of "
+                  f"{len(TERMS)} terms")
+            if against <= 2:
+                print("         thin: the margin rests on one or two terms, so "
+                      "a sampling error in any of them flips it")
 
     flags = " ".join(
         f"--w-{name.replace('_', '-')} {weights[name]:.4g}" for name in TERMS
